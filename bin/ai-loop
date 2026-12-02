@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""ai-loop — ciclo Claude (planeja/revisa) + Gemini (implementa) com gate automático.
+
+Uso:
+  ai-loop init [--stack firmware|django|react|generic]   # prepara o repositório atual
+  ai-loop run <TICKET_ID> [--max-iter 3]                  # roda o ciclo para um ticket já planejado
+
+Variáveis de ambiente (opcionais):
+  AI_LOOP_GEMINI_CMD      comando do Gemini (padrão: "gemini --yolo -p"); o prompt vai como último argumento
+  AI_LOOP_CLAUDE_CMD      comando do Claude (padrão: "claude -p"); instrução como argumento, material via stdin
+  AI_LOOP_MAX_DIFF_CHARS  limite do diff enviado ao revisor (padrão: 60000)
+  AI_LOOP_STEP_TIMEOUT    timeout em segundos de cada etapa (padrão: 1800)
+
+Saída: silenciosa. Só o status final aparece no terminal; o resto vai para .ai/runs/<ID>/.
+Códigos de saída: 0 aprovado | 2 estourou iterações | 1 erro.
+"""
+import argparse
+import datetime
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KIT_DIR = Path(__file__).resolve().parent.parent
+GEMINI_CMD = os.environ.get("AI_LOOP_GEMINI_CMD", "gemini --yolo -p")
+CLAUDE_CMD = os.environ.get("AI_LOOP_CLAUDE_CMD", "claude -p")
+MAX_DIFF_CHARS = int(os.environ.get("AI_LOOP_MAX_DIFF_CHARS", "60000"))
+STEP_TIMEOUT = int(os.environ.get("AI_LOOP_STEP_TIMEOUT", "1800"))
+
+VERDICT_RE = re.compile(r"VEREDITO:\s*(APROVADO_COM_PENDENCIAS_MANUAIS|APROVADO|REPROVADO)")
+# Arquivos que o implementador não pode alterar (REVIEW.md é do orquestrador, não entra na checagem)
+PROTECTED = ["SPEC.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".ai/gate.sh"]
+
+
+class LoopError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- utilidades
+def run(cmd, cwd, log_path=None, input_text=None, check=False):
+    """Roda um comando; grava stdout+stderr em log_path. Retorna (rc, saída)."""
+    try:
+        p = subprocess.run(
+            cmd, cwd=cwd, input=input_text, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=STEP_TIMEOUT,
+        )
+        out, rc = p.stdout or "", p.returncode
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        out += f"\n[ai-loop] TIMEOUT após {STEP_TIMEOUT}s"
+        rc = 124
+    except FileNotFoundError:
+        raise LoopError(f"comando não encontrado: {cmd[0]}")
+    if log_path:
+        Path(log_path).write_text(out)
+    if check and rc != 0:
+        raise LoopError(f"falhou ({rc}): {' '.join(cmd)}\n{out[-2000:]}")
+    return rc, out
+
+
+def git(args, cwd, check=True):
+    return run(["git", *args], cwd, check=check)[1].strip()
+
+
+def repo_root():
+    try:
+        return Path(git(["rev-parse", "--show-toplevel"], Path.cwd()))
+    except LoopError:
+        raise LoopError("não é um repositório git")
+
+
+def tail(text, n=80):
+    return "\n".join(text.splitlines()[-n:])
+
+
+def render(template_name, **kw):
+    text = (KIT_DIR / "prompts" / template_name).read_text()
+    for k, v in kw.items():
+        text = text.replace("{{" + k + "}}", str(v))
+    return text
+
+
+# ---------------------------------------------------------------- init
+def cmd_init(args):
+    root = repo_root()
+    created, skipped = [], []
+
+    def place(src, dst, executable=False):
+        dst = root / dst
+        if dst.exists():
+            skipped.append(str(dst.relative_to(root)))
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(src, dst)
+        if executable:
+            dst.chmod(0o755)
+        created.append(str(dst.relative_to(root)))
+
+    place(KIT_DIR / "templates" / "AGENTS.md", "AGENTS.md")
+    place(KIT_DIR / "templates" / "CLAUDE.md", "CLAUDE.md")
+    place(KIT_DIR / "templates" / "GEMINI.md", "GEMINI.md")
+    place(KIT_DIR / "gates" / f"{args.stack}.sh", ".ai/gate.sh", executable=True)
+    gi = root / ".ai" / ".gitignore"
+    if not gi.exists():
+        gi.write_text("runs/\n")
+        created.append(".ai/.gitignore")
+
+    print("ai-loop init:")
+    for c in created:
+        print(f"  criado  {c}")
+    for s in skipped:
+        print(f"  já existe (não alterado)  {s}")
+    if "CLAUDE.md" in skipped:
+        print("  -> adicione a linha '@AGENTS.md' no topo do seu CLAUDE.md existente.")
+    if "GEMINI.md" in skipped:
+        print("  -> adicione a linha '@./AGENTS.md' no topo do seu GEMINI.md existente.")
+    print("Próximo passo: preencha AGENTS.md e ajuste .ai/gate.sh para o projeto.")
+    return 0
+
+
+# ---------------------------------------------------------------- run
+def prepare_branch(root, tid, tdir):
+    branch = f"ai/{tid}"
+    current = git(["rev-parse", "--abbrev-ref", "HEAD"], root)
+
+    # Só aceita sujeira dentro da pasta do ticket (o SPEC recém-escrito).
+    dirty = [l[3:] for l in git(["status", "--porcelain", "--untracked-files=all"], root).splitlines() if l.strip()]
+    rel_tdir = str(tdir.relative_to(root))
+    foreign = [d for d in dirty if not d.startswith(rel_tdir) and not d.startswith(".ai/runs")]
+    if foreign:
+        raise LoopError("há mudanças não commitadas fora do ticket; commite ou guarde antes:\n  "
+                        + "\n  ".join(foreign[:15]))
+
+    if current != branch:
+        exists = run(["git", "rev-parse", "--verify", "--quiet", branch], root)[0] == 0
+        git(["switch", branch] if exists else ["switch", "-c", branch], root)
+
+    git(["add", "--", rel_tdir], root)
+    if run(["git", "diff", "--cached", "--quiet"], root)[0] != 0:
+        git(["commit", "-q", "--no-verify", "-m", f"ai-loop({tid}): spec"], root)
+    return branch, git(["rev-parse", "HEAD"], root)
+
+
+def check_protected(root, base, run_dir):
+    changed = git(["diff", "--name-only", base, "HEAD"], root).splitlines()
+    touched = [c for c in changed if any(c == p or c.endswith("/" + p) for p in PROTECTED)]
+    if touched:
+        (run_dir / "protected_violation.txt").write_text("\n".join(touched))
+    return touched
+
+
+def cmd_run(args):
+    root = repo_root()
+    tid = args.ticket
+    tdir = root / ".ai" / "tickets" / tid
+    spec = tdir / "SPEC.md"
+    notes = tdir / "IMPL_NOTES.md"
+    review = tdir / "REVIEW.md"
+    gate = root / ".ai" / "gate.sh"
+    if not spec.exists():
+        raise LoopError(f"SPEC não encontrado: {spec.relative_to(root)} (rode /plan-ticket antes)")
+    if not gate.exists():
+        raise LoopError(".ai/gate.sh não existe (rode 'ai-loop init')")
+
+    branch, base = prepare_branch(root, tid, tdir)
+    runs = root / ".ai" / "runs" / tid / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    runs.mkdir(parents=True, exist_ok=True)
+    if review.exists():
+        review.unlink()  # revisão de uma execução anterior não vale para esta
+
+    gemini = shlex.split(GEMINI_CMD)
+    claude = shlex.split(CLAUDE_CMD)
+    rel = lambda p: p.relative_to(root)
+    history = []
+
+    for i in range(1, args.max_iter + 1):
+        it = runs / f"iter-{i}"
+        it.mkdir()
+
+        # 1) Implementação (Gemini)
+        prompt = render(
+            "implement_first.md" if i == 1 else "implement_fix.md",
+            SPEC=rel(spec), NOTES=rel(notes), REVIEW=rel(review),
+            NOTES_TEMPLATE=KIT_DIR / "templates" / "IMPL_NOTES.md",
+        )
+        rc, _ = run(gemini + [prompt], root, it / "gemini.log")
+        if rc != 0:
+            history.append(f"iter {i}: Gemini saiu com código {rc} (ver {rel(it / 'gemini.log')})")
+
+        # Commit da iteração (o orquestrador é o único que commita)
+        git(["add", "-A"], root)
+        if run(["git", "diff", "--cached", "--quiet"], root)[0] != 0:
+            git(["commit", "-q", "--no-verify", "-m", f"ai-loop({tid}): iter {i}"], root)
+
+        # 2) Gate determinístico
+        grc, gout = run(["bash", str(gate)], root, it / "gate.log")
+        if grc != 0:
+            review.write_text(
+                "VEREDITO: REPROVADO\n\n## Motivo\nO gate (`.ai/gate.sh`) falhou. Corrija até passar.\n\n"
+                f"## Últimas linhas do gate\n```\n{tail(gout)}\n```\n"
+            )
+            shutil.copy(review, it / "review.md")
+            history.append(f"iter {i}: gate falhou")
+            continue
+
+        # 3) Revisão (Claude headless) — recebe só o necessário via stdin
+        diff = git(["diff", base, "HEAD", "--", ".", ":(exclude).ai"], root, check=False)
+        truncated = len(diff) > MAX_DIFF_CHARS
+        if truncated:
+            diff = diff[:MAX_DIFF_CHARS] + "\n[... diff truncado pelo ai-loop ...]"
+        protected = check_protected(root, base, it)
+        bundle = (
+            f"# SPEC.md\n{spec.read_text()}\n\n"
+            f"# IMPL_NOTES.md\n{notes.read_text() if notes.exists() else '(o implementador não gerou IMPL_NOTES.md)'}\n\n"
+            f"# Gate\nPassou. Últimas linhas:\n```\n{tail(gout, 30)}\n```\n\n"
+            + (f"# ALERTA\nArquivos protegidos alterados: {', '.join(protected)}\n\n" if protected else "")
+            + f"# Diff (base {base[:8]} -> HEAD){' — TRUNCADO' if truncated else ''}\n```diff\n{diff}\n```\n"
+        )
+        (it / "review_input.md").write_text(bundle)
+        rc, rout = run(claude + [render("review.md")], root, it / "claude.log", input_text=bundle)
+        m = VERDICT_RE.search(rout)
+        if rc != 0 or not m:
+            review.write_text(
+                "VEREDITO: REPROVADO\n\n## Motivo\nO revisor não respondeu no formato esperado. "
+                "Revise a implementação contra o SPEC e o DoD do AGENTS.md.\n"
+            )
+            history.append(f"iter {i}: revisão inválida (ver {rel(it / 'claude.log')})")
+            continue
+
+        review.write_text(rout[m.start():].strip() + "\n")
+        shutil.copy(review, it / "review.md")
+        verdict = m.group(1)
+        history.append(f"iter {i}: {verdict}")
+
+        if verdict.startswith("APROVADO"):
+            git(["add", "-A"], root)
+            if run(["git", "diff", "--cached", "--quiet"], root)[0] != 0:
+                git(["commit", "-q", "--no-verify", "-m", f"ai-loop({tid}): review aprovado"], root)
+            print(f"[ai-loop] {tid}: {verdict} na iteração {i} (branch {branch})")
+            print("[ai-loop] histórico: " + " | ".join(history))
+            print(f"[ai-loop] revisão final: {rel(review)}")
+            if verdict == "APROVADO_COM_PENDENCIAS_MANUAIS":
+                print("[ai-loop] há itens para verificar manualmente (ver seção 'Pendências manuais').")
+            return 0
+
+    print(f"[ai-loop] {tid}: NÃO concluído após {args.max_iter} iterações (branch {branch})")
+    print("[ai-loop] histórico: " + " | ".join(history))
+    print(f"[ai-loop] última revisão: {rel(review)} | logs: {rel(runs)}")
+    return 2
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ai-loop", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_init = sub.add_parser("init", help="prepara o repositório atual")
+    p_init.add_argument("--stack", default="generic", choices=["firmware", "django", "react", "generic"])
+    p_run = sub.add_parser("run", help="roda o ciclo para um ticket")
+    p_run.add_argument("ticket")
+    p_run.add_argument("--max-iter", type=int, default=3)
+    args = ap.parse_args()
+    try:
+        return cmd_init(args) if args.cmd == "init" else cmd_run(args)
+    except LoopError as e:
+        print(f"[ai-loop] erro: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
