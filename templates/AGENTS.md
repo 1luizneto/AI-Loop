@@ -1,7 +1,7 @@
-# Regras do projeto (compartilhadas por Claude e Gemini)
+# Regras do projeto (compartilhadas por Claude e pelo implementador)
 
-> Fonte única das regras. CLAUDE.md e GEMINI.md importam este arquivo.
-> Mudou uma regra? Mude aqui, nunca só em um dos dois.
+> Fonte única das regras. O CLAUDE.md importa este arquivo e o Antigravity CLI (agy) lê ele automaticamente.
+> Mudou uma regra? Mude aqui.
 
 ## Contexto
 - <O que é o projeto, em 2–3 linhas. Ex.: firmware do N-Hub (ESP32), comunicação MQTT com sensores.>

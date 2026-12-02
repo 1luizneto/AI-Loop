@@ -4,23 +4,25 @@ Ciclo de desenvolvimento híbrido para qualquer stack (firmware, Django, React�
 
 ```
 Você + Claude (sessão interativa)          automático (/ticket)
-┌──────────────────────────────┐   ┌──────────────────────────────────────────────────┐
-│ /plan-ticket → SPEC.md        │──▶│ Gemini implementa → gate.sh → Claude revisa diff │
-│ (você aprova o plano)         │   │        ▲                              │           │
-└──────────────────────────────┘   │        └──── REPROVADO (≤ max-iter) ◀─┘           │
-                                   └──────────────────────────────────────────────────┘
+┌──────────────────────────────┐   ┌───────────────────────────────────────────────────┐
+│ /plan-ticket → SPEC.md        │──▶│ agy implementa → gate.sh → Claude revisa o diff   │
+│ (você aprova o plano)         │   │       ▲                               │           │
+└──────────────────────────────┘   │       └──── REPROVADO (≤ max-iter) ◀──┘           │
+                                   └───────────────────────────────────────────────────┘
 ```
 
 - **Claude** planeja (com você) e revisa (headless, só SPEC + IMPL_NOTES + resultado do gate + diff).
-- **Gemini** implementa e entrega só código + `IMPL_NOTES.md` curto.
-- **Gate** (`.ai/gate.sh`) decide de forma determinística se compila e passa nos testes. Se falhar, volta pro Gemini **sem gastar Claude**.
+- **Implementador**: Antigravity CLI (`agy`) por padrão, que usa a cota da sua assinatura Google AI. Entrega só código + `IMPL_NOTES.md` curto. Dá pra trocar por outra ferramenta (ver Configuração).
+- **Gate** (`.ai/gate.sh`) decide de forma determinística se compila e passa nos testes. Se falhar, volta pro implementador **sem gastar Claude**.
 
 ## Instalação (uma vez, no Mac)
 
-Pré-requisitos: `claude` (Claude Code) e `gemini` (Gemini CLI) instalados e logados, `git`, `python3`.
+Pré-requisitos: `claude` (Claude Code) e `agy` (Antigravity CLI) instalados e logados, `git`, `python3`.
+
+> O login do `agy` precisa ser feito uma vez numa sessão interativa (`agy`). O modo headless (`agy -p`) reaproveita essa credencial.
 
 ```bash
-cd ai-loop && ./install.sh
+./install.sh
 ```
 
 Isso instala o kit em `~/.ai-loop` e os comandos globais `/ai-init`, `/plan-ticket` e `/ticket` em `~/.claude/commands/`. Eles ficam disponíveis em qualquer repositório.
@@ -37,12 +39,13 @@ Isso cria:
 
 | Arquivo | Papel |
 |---|---|
-| `AGENTS.md` | **Fonte única** das regras do projeto e do DoD. Lido pelos dois modelos. |
+| `AGENTS.md` | **Fonte única** das regras do projeto e do DoD. O CLAUDE.md importa e o `agy` lê automaticamente. |
 | `CLAUDE.md` | `@AGENTS.md` + papel do Claude (planejar/revisar). |
-| `GEMINI.md` | `@./AGENTS.md` + papel do Gemini (implementar, sem documentação longa, sem commit). |
 | `.ai/gate.sh` | Build + testes + lint/análise estática do projeto. |
 
-Regra de ouro: **regra do projeto → AGENTS.md; regra de um ticket → seção "Instruções para o implementador" do SPEC.** O GEMINI.md não muda por ticket.
+As regras fixas do implementador (não ampliar escopo, sem documentação longa, sem commit, sem subagentes paralelos) ficam no kit, em `~/.ai-loop/prompts/implementer_rules.md`, e são injetadas em todo prompt de implementação. Assim valem com qualquer ferramenta.
+
+Regra de ouro: **regra do projeto → AGENTS.md; regra de um ticket → seção "Instruções para o implementador" do SPEC.**
 
 ## Por ticket
 
@@ -67,28 +70,36 @@ Também dá pra rodar direto no terminal: `~/.ai-loop/bin/ai-loop run NHUB-12 --
   gate.sh
   tickets/<ID>/SPEC.md  IMPL_NOTES.md  REVIEW.md   (versionados)
   runs/<ID>/<timestamp>/iter-N/                    (logs, ignorados pelo git)
-     gemini.log  gate.log  review_input.md  claude.log  review.md
+     impl.log  gate.log  review_input.md  claude.log  review.md
 ```
 
 ## Configuração
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `AI_LOOP_GEMINI_CMD` | `gemini --yolo -p` | Ex.: `gemini --yolo -m gemini-2.5-pro -p` |
-| `AI_LOOP_CLAUDE_CMD` | `claude -p` | Ex.: `claude -p --model sonnet` para revisar mais barato |
+| `AI_LOOP_IMPL_CMD` | `agy --dangerously-skip-permissions --disable-slash-commands -p` | Implementador. O prompt vai como último argumento. Ex.: acrescente `--model <nome>` ou `--effort medium` antes do `-p` |
+| `AI_LOOP_CLAUDE_CMD` | `claude -p` | Revisor. Ex.: `claude -p --model sonnet` para revisar mais barato |
 | `AI_LOOP_MAX_DIFF_CHARS` | `60000` | Diff maior que isso é truncado para o revisor |
 | `AI_LOOP_STEP_TIMEOUT` | `1800` | Timeout (s) de cada etapa |
 
+Outros implementadores: qualquer CLI que aceite um prompt como último argumento e edite arquivos sozinha. Ex.: Gemini CLI com chave de API paga → `AI_LOOP_IMPL_CMD="gemini --yolo -p"`. (`AI_LOOP_GEMINI_CMD` ainda é aceito como nome antigo.)
+
+> Nota: desde junho/2026 o Gemini CLI não aceita mais login com conta Google pessoal (gratuita, AI Pro ou Ultra). Quem assina AI Pro/Ultra usa a cota pelo Antigravity CLI.
+
 ## Antes do primeiro uso real
 
-- Confira as flags na sua versão: `claude --help` e `gemini --help` (`-p`, `--yolo`, `-m`). Se mudarem, ajuste as variáveis acima.
-- Confira se o seu Gemini CLI resolve o import `@./AGENTS.md` dentro do GEMINI.md. Se não resolver, configure o Gemini para ler `AGENTS.md` como arquivo de contexto (`context.fileName` no `settings.json`) ou cole o conteúdo.
+- Teste o headless: `agy -p "responda só: ok" > /tmp/t.txt 2>&1; echo $?; cat /tmp/t.txt` deve imprimir `0` e `ok`.
 - Rode `bash .ai/gate.sh` no estado atual do repo: ele precisa **passar** antes de qualquer ticket.
-- O Gemini roda com `--yolo` (aplica mudanças sem pedir confirmação). Por isso o ciclo sempre trabalha em branch própria e recusa começar com mudanças não commitadas fora do ticket.
+- O implementador roda com `--dangerously-skip-permissions` (aplica mudanças sem pedir confirmação). Por isso o ciclo sempre trabalha em branch própria e recusa começar com mudanças não commitadas fora do ticket.
+- Acompanhe a cota nos primeiros tickets: `agy usage`.
 
 ## Garantias do orquestrador
 
-- Só o orquestrador commita. O Gemini é instruído a não commitar.
-- Se o Gemini alterar SPEC/AGENTS/CLAUDE/GEMINI/gate.sh, o revisor recebe um ALERTA e deve reprovar.
+- Só o orquestrador commita. O implementador é instruído a não commitar.
+- Se o implementador alterar SPEC/AGENTS/CLAUDE/gate.sh, o revisor recebe um ALERTA e deve reprovar.
 - Revisão fora do formato (sem `VEREDITO:`) conta como reprovação.
 - A saída no terminal é mínima: só linhas `[ai-loop]`.
+
+## Licença
+
+MIT. Ver [LICENSE](LICENSE).

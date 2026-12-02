@@ -19,7 +19,7 @@ done
 
 echo "ai-loop instalado em $DEST"
 echo "Comandos do Claude Code: /ai-init, /plan-ticket, /ticket"
-for c in claude gemini git python3; do
+for c in claude agy git python3; do
   command -v "$c" >/dev/null || echo "AVISO: '$c' não encontrado no PATH"
 done
 echo "Opcional: adicione ao ~/.zshrc ->  export PATH=\"\$HOME/.ai-loop/bin:\$PATH\""

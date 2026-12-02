@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""ai-loop — ciclo Claude (planeja/revisa) + Gemini (implementa) com gate automático.
+"""ai-loop — ciclo Claude (planeja/revisa) + implementador (Antigravity CLI/agy por padrão) com gate automático.
 
 Uso:
   ai-loop init [--stack firmware|django|react|generic]   # prepara o repositório atual
   ai-loop run <TICKET_ID> [--max-iter 3]                  # roda o ciclo para um ticket já planejado
 
 Variáveis de ambiente (opcionais):
-  AI_LOOP_GEMINI_CMD      comando do Gemini (padrão: "gemini --yolo -p"); o prompt vai como último argumento
+  AI_LOOP_IMPL_CMD        comando do implementador; o prompt vai como último argumento
+                          (padrão: "agy --dangerously-skip-permissions --disable-slash-commands -p")
+                          ex. Gemini CLI com chave de API: "gemini --yolo -p"
+  AI_LOOP_GEMINI_CMD      nome antigo de AI_LOOP_IMPL_CMD (ainda aceito)
   AI_LOOP_CLAUDE_CMD      comando do Claude (padrão: "claude -p"); instrução como argumento, material via stdin
   AI_LOOP_MAX_DIFF_CHARS  limite do diff enviado ao revisor (padrão: 60000)
   AI_LOOP_STEP_TIMEOUT    timeout em segundos de cada etapa (padrão: 1800)
@@ -25,14 +28,15 @@ import sys
 from pathlib import Path
 
 KIT_DIR = Path(__file__).resolve().parent.parent
-GEMINI_CMD = os.environ.get("AI_LOOP_GEMINI_CMD", "gemini --yolo -p")
+IMPL_CMD = os.environ.get("AI_LOOP_IMPL_CMD") or os.environ.get(
+    "AI_LOOP_GEMINI_CMD", "agy --dangerously-skip-permissions --disable-slash-commands -p")
 CLAUDE_CMD = os.environ.get("AI_LOOP_CLAUDE_CMD", "claude -p")
 MAX_DIFF_CHARS = int(os.environ.get("AI_LOOP_MAX_DIFF_CHARS", "60000"))
 STEP_TIMEOUT = int(os.environ.get("AI_LOOP_STEP_TIMEOUT", "1800"))
 
 VERDICT_RE = re.compile(r"VEREDITO:\s*(APROVADO_COM_PENDENCIAS_MANUAIS|APROVADO|REPROVADO)")
 # Arquivos que o implementador não pode alterar (REVIEW.md é do orquestrador, não entra na checagem)
-PROTECTED = ["SPEC.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".ai/gate.sh"]
+PROTECTED = ["SPEC.md", "AGENTS.md", "CLAUDE.md", ".ai/gate.sh"]
 
 
 class LoopError(Exception):
@@ -78,6 +82,9 @@ def tail(text, n=80):
 
 def render(template_name, **kw):
     text = (KIT_DIR / "prompts" / template_name).read_text()
+    if template_name.startswith("implement_"):
+        # Regras do papel vão no próprio prompt: funcionam com qualquer ferramenta (agy, gemini...)
+        text = (KIT_DIR / "prompts" / "implementer_rules.md").read_text() + "\n" + text
     for k, v in kw.items():
         text = text.replace("{{" + k + "}}", str(v))
     return text
@@ -101,7 +108,6 @@ def cmd_init(args):
 
     place(KIT_DIR / "templates" / "AGENTS.md", "AGENTS.md")
     place(KIT_DIR / "templates" / "CLAUDE.md", "CLAUDE.md")
-    place(KIT_DIR / "templates" / "GEMINI.md", "GEMINI.md")
     place(KIT_DIR / "gates" / f"{args.stack}.sh", ".ai/gate.sh", executable=True)
     gi = root / ".ai" / ".gitignore"
     if not gi.exists():
@@ -115,8 +121,6 @@ def cmd_init(args):
         print(f"  já existe (não alterado)  {s}")
     if "CLAUDE.md" in skipped:
         print("  -> adicione a linha '@AGENTS.md' no topo do seu CLAUDE.md existente.")
-    if "GEMINI.md" in skipped:
-        print("  -> adicione a linha '@./AGENTS.md' no topo do seu GEMINI.md existente.")
     print("Próximo passo: preencha AGENTS.md e ajuste .ai/gate.sh para o projeto.")
     return 0
 
@@ -171,7 +175,7 @@ def cmd_run(args):
     if review.exists():
         review.unlink()  # revisão de uma execução anterior não vale para esta
 
-    gemini = shlex.split(GEMINI_CMD)
+    impl = shlex.split(IMPL_CMD)
     claude = shlex.split(CLAUDE_CMD)
     rel = lambda p: p.relative_to(root)
     history = []
@@ -180,15 +184,15 @@ def cmd_run(args):
         it = runs / f"iter-{i}"
         it.mkdir()
 
-        # 1) Implementação (Gemini)
+        # 1) Implementação (agy por padrão)
         prompt = render(
             "implement_first.md" if i == 1 else "implement_fix.md",
             SPEC=rel(spec), NOTES=rel(notes), REVIEW=rel(review),
             NOTES_TEMPLATE=KIT_DIR / "templates" / "IMPL_NOTES.md",
         )
-        rc, _ = run(gemini + [prompt], root, it / "gemini.log")
+        rc, _ = run(impl + [prompt], root, it / "impl.log")
         if rc != 0:
-            history.append(f"iter {i}: Gemini saiu com código {rc} (ver {rel(it / 'gemini.log')})")
+            history.append(f"iter {i}: implementador saiu com código {rc} (ver {rel(it / 'impl.log')})")
 
         # Commit da iteração (o orquestrador é o único que commita)
         git(["add", "-A"], root)

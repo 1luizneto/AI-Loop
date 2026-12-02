@@ -1,5 +1,5 @@
 ---
-description: Prepara o repositório atual para o ai-loop (AGENTS.md, CLAUDE.md, GEMINI.md, .ai/gate.sh)
+description: Prepara o repositório atual para o ai-loop (AGENTS.md, CLAUDE.md, .ai/gate.sh)
 argument-hint: firmware | django | react | generic
 allowed-tools: Bash(~/.ai-loop/bin/ai-loop:*)
 ---

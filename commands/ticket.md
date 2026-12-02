@@ -1,5 +1,5 @@
 ---
-description: Roda o ciclo automático Gemini → gate → revisão do Claude para um ticket já planejado
+description: Roda o ciclo automático implementador (agy) → gate → revisão do Claude para um ticket já planejado
 argument-hint: <ID> [--max-iter N]
 allowed-tools: Bash(~/.ai-loop/bin/ai-loop:*), Bash(ai-loop:*), Read(.ai/tickets/**)
 ---
